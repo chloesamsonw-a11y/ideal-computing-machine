@@ -1,0 +1,43 @@
+name: Windows RDP Workspace
+
+on:
+  workflow_dispatch:
+
+jobs:
+  windows-desktop:
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Enable RDP and Firewall
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -name "fDenyTSConnections" -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -name "UserAuthentication" -Value 1
+
+      - name: Create Admin User
+        run: |
+          $Password = ConvertTo-SecureString "${{ secrets.RDP_PASSWORD }}" -AsPlainText -Force
+          New-LocalUser -Name "${{ secrets.RDP_USERNAME }}" -Password $Password -FullName "RDP User" -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member "${{ secrets.RDP_USERNAME }}"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "${{ secrets.RDP_USERNAME }}"
+
+      - name: Install and Connect Tailscale
+        run: |
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" -OutFile "$env:TEMP\tailscale.exe"
+          Start-Process -FilePath "$env:TEMP\tailscale.exe" -ArgumentList "/S" -Wait
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" --hostname="gh-win-$env:GITHUB_RUN_ID"
+          Start-Sleep -Seconds 5
+          $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+          echo "=== CONNECTION DETAILS ==="
+          echo "IP Address: $tsIP"
+          echo "Username: ${{ secrets.RDP_USERNAME }}"
+          echo "=========================="
+
+      - name: Keep Alive (120 Mins)
+        run: |
+          while ($true) {
+            Write-Host "Session active at $(Get-Date)"
+            Start-Sleep -Seconds 300
+          }
+          
