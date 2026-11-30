@@ -1,7 +1,11 @@
+
 name: Windows RDP Workspace
 
 on:
   workflow_dispatch:
+
+permissions:
+  actions: read
 
 jobs:
   windows-desktop:
@@ -9,19 +13,147 @@ jobs:
     timeout-minutes: 120
 
     steps:
+      # ORIGINAL: Enable RDP
       - name: Enable RDP and Firewall
         run: |
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -name "fDenyTSConnections" -Value 0
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -name "UserAuthentication" -Value 1
+        shell: powershell
 
+      # ORIGINAL: Create Admin User
       - name: Create Admin User
         run: |
           $Password = ConvertTo-SecureString "${{ secrets.RDP_PASSWORD }}" -AsPlainText -Force
           New-LocalUser -Name "${{ secrets.RDP_USERNAME }}" -Password $Password -FullName "RDP User" -AccountNeverExpires
           Add-LocalGroupMember -Group "Administrators" -Member "${{ secrets.RDP_USERNAME }}"
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "${{ secrets.RDP_USERNAME }}"
+        shell: powershell
 
+      # NEW: Find the latest previous Files backup
+      - name: Find Previous Files Backup
+        id: find-backup
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
+          }
+
+          $base = "https://api.github.com/repos/$env:GITHUB_REPOSITORY"
+          $current = Invoke-RestMethod "$base/actions/runs/$env:GITHUB_RUN_ID" -Headers $headers
+
+          $runs = Invoke-RestMethod "$base/actions/workflows/$($current.workflow_id)/runs?per_page=100" -Headers $headers
+
+          $previousRuns = @(
+            $runs.workflow_runs |
+            Where-Object {
+              $_.id -ne [long]$env:GITHUB_RUN_ID -and
+              $_.status -eq "completed" -and
+              $_.head_branch -eq $env:GITHUB_REF_NAME
+            } |
+            Sort-Object run_number -Descending
+          )
+
+          $backupRun = ""
+
+          foreach ($run in $previousRuns) {
+            $artifacts = Invoke-RestMethod "$base/actions/runs/$($run.id)/artifacts?per_page=100" -Headers $headers
+
+            $backup = $artifacts.artifacts |
+              Where-Object { $_.name -eq "cloud-files" -and -not $_.expired } |
+              Select-Object -First 1
+
+            if ($backup) {
+              $backupRun = "$($run.id)"
+              break
+            }
+          }
+
+          [IO.File]::AppendAllText(
+            $env:GITHUB_OUTPUT,
+            "run_id=$backupRun`n",
+            [Text.UTF8Encoding]::new($false)
+          )
+
+          if ($backupRun) {
+            Write-Host "Previous backup found in run $backupRun"
+          } else {
+            Write-Host "No previous backup found. A new drive will be created."
+          }
+
+      # NEW: Download previous F drive
+      - name: Download Previous Files Backup
+        if: steps.find-backup.outputs.run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: cloud-files
+          path: C:\cloud-restore
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.find-backup.outputs.run_id }}
+
+      # NEW: Create or restore F drive
+      - name: Restore F Drive
+        id: mount-files
+        shell: powershell
+        env:
+          RDP_USERNAME: ${{ secrets.RDP_USERNAME }}
+        run: |
+          $disk = "C:\cloud-files.vhdx"
+          $restored = "C:\cloud-restore\cloud-files.vhdx"
+
+          if (Test-Path $restored) {
+            Copy-Item $restored $disk -Force
+            Write-Host "Restoring existing virtual disk..."
+
+            $commands = @"
+          select vdisk file="$disk"
+          attach vdisk
+          select partition 1
+          assign letter=F
+          "@
+          } else {
+            Write-Host "Creating a new 10 GB expandable virtual disk..."
+
+            $commands = @"
+          create vdisk file="$disk" maximum=10240 type=expandable
+          select vdisk file="$disk"
+          attach vdisk
+          create partition primary
+          format fs=ntfs quick label=CloudFiles
+          assign letter=F
+          "@
+          }
+
+          $script = "$env:TEMP\mount-cloud-disk.txt"
+          Set-Content -Path $script -Value $commands -Encoding ASCII
+
+          diskpart /s $script
+
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path "F:\")) {
+            throw "Failed to create or mount F drive."
+          }
+
+          New-Item -ItemType Directory -Force -Path @(
+            "F:\Files\Applications",
+            "F:\Files\Games",
+            "F:\Files\Executables",
+            "F:\Files\Installers",
+            "F:\Files\Downloads",
+            "F:\Files\Documents",
+            "F:\Files\Projects",
+            "F:\Files\Saves"
+          ) | Out-Null
+
+          icacls.exe "F:\Files" /grant "Users:(OI)(CI)M" /T /C
+
+          Write-Host "F:\Files is ready!"
+
+      # ORIGINAL: Install and Connect Tailscale
       - name: Install and Connect Tailscale
         run: |
           Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" -OutFile "$env:TEMP\tailscale.exe"
@@ -33,11 +165,55 @@ jobs:
           echo "IP Address: $tsIP"
           echo "Username: ${{ secrets.RDP_USERNAME }}"
           echo "=========================="
+        shell: powershell
 
-      - name: Keep Alive (120 Mins)
+      # ORIGINAL keep-alive, shortened to leave backup time
+      - name: Keep Alive (90 Mins)
+        shell: powershell
         run: |
-          while ($true) {
+          $end = (Get-Date).AddMinutes(90)
+
+          while ((Get-Date) -lt $end) {
             Write-Host "Session active at $(Get-Date)"
             Start-Sleep -Seconds 300
           }
+
+      # NEW: Detach disk safely before backup
+      - name: Save Files Drive
+        id: save-files
+        if: always() && steps.mount-files.outcome == 'success'
+        shell: powershell
+        run: |
+          $disk = "C:\cloud-files.vhdx"
+
+          $commands = @"
+          select vdisk file="$disk"
+          detach vdisk
+          "@
+
+          $script = "$env:TEMP\save-cloud-disk.txt"
+          Set-Content -Path $script -Value $commands -Encoding ASCII
+
+          diskpart /s $script
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not safely detach the Files drive."
+          }
+
+          if (!(Test-Path $disk)) {
+            throw "Cloud disk backup file is missing."
+          }
+
+          Write-Host "Files drive detached and ready for backup."
+
+      # NEW: Upload persistent disk
+      - name: Upload Files Backup
+        if: always() && steps.save-files.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-files
+          path: C:\cloud-files.vhdx
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 0
           
